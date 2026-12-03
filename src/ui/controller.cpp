@@ -381,6 +381,8 @@ static bool is_logical_edge(const HalfedgeMesh& halfedge_mesh, size_t triangle_i
 }
 
 // Find the edge connecting two vertices that are known to be adjacent.
+// Returns nullptr when no such edge exists: the two endpoints of a triangle edge may be the two
+// ends of a triangulation diagonal, and silently returning some other edge would hide that.
 static Edge* find_edge_between(Vertex* a, Vertex* b)
 {
     Halfedge* h = a->halfedge;
@@ -390,7 +392,140 @@ static Edge* find_edge_between(Vertex* a, Vertex* b)
         }
         h = h->inv->next;
     } while (h != a->halfedge);
-    return a->halfedge->edge;
+    return nullptr;
+}
+
+// Projects a world-space point to screen pixels using the same camera as the viewport.
+// Returns false when the point has no usable projection.
+static bool project_to_screen(
+    const Matrix4f& view_projection, const Eigen::Vector2f& display_size, const Vector3f& world,
+    Eigen::Vector2f& screen
+)
+{
+    const Vector4f clip = view_projection * world.homogeneous();
+    if (std::abs(clip.w()) < 1e-6f) {
+        return false;
+    }
+    const Vector3f ndc = clip.head<3>() / clip.w();
+    screen = Eigen::Vector2f(
+        (ndc.x() + 1.0f) * 0.5f * display_size.x(), (1.0f - ndc.y()) * 0.5f * display_size.y()
+    );
+    return true;
+}
+
+// Distance from a 2D point to the segment [a, b], in pixels.
+static float distance_to_segment_2d(
+    const Eigen::Vector2f& point, const Eigen::Vector2f& a, const Eigen::Vector2f& b
+)
+{
+    const Eigen::Vector2f ab         = b - a;
+    const float           squ_length = ab.squaredNorm();
+    if (squ_length < 1e-6f) {
+        return (point - a).norm();
+    }
+    const float t = clamp(0.0f, 1.0f, (point - a).dot(ab) / squ_length);
+    return (point - (a + t * ab)).norm();
+}
+
+// Even-odd test: is `point` inside the screen-space polygon `ring`?
+static bool point_in_polygon(
+    const Eigen::Vector2f& point, const std::vector<Eigen::Vector2f>& ring
+)
+{
+    bool inside = false;
+    const size_t n = ring.size();
+    for (size_t i = 0, j = n - 1; i < n; j = i++) {
+        const Eigen::Vector2f& a = ring[i];
+        const Eigen::Vector2f& b = ring[j];
+        if (((a.y() > point.y()) != (b.y() > point.y()))
+            && (point.x()
+                < (b.x() - a.x()) * (point.y() - a.y()) / (b.y() - a.y()) + a.x())) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+// The result of a screen-space pick: at most one of the three is set, in priority order.
+struct ScreenPick
+{
+    Vertex* vertex = nullptr;
+    Edge*   edge   = nullptr;
+    Face*   face   = nullptr;
+};
+
+// Picks the element nearest to the cursor entirely in screen space.
+//
+// This is the fallback used when the view ray misses every triangle, which happens when the click
+// lands exactly on a triangle boundary: the two triangles that share that boundary can both reject
+// the ray, so a purely ray-based pick would silently select nothing.
+static ScreenPick pick_in_screen_space(
+    HalfedgeMesh& halfedge_mesh, const Eigen::Vector2f& cursor,
+    const Eigen::Vector2f& display_size, const Matrix4f& view_projection, float radius_px
+)
+{
+    ScreenPick result;
+    // A vertex radius is larger than an edge radius for the same reason as in the ray-based path.
+    float best_vertex_d = 1.5f * radius_px;
+    for (Vertex* v = halfedge_mesh.vertices.head; v != nullptr; v = v->next_node) {
+        Eigen::Vector2f screen;
+        if (!project_to_screen(view_projection, display_size, v->pos, screen)) {
+            continue;
+        }
+        const float distance = (screen - cursor).norm();
+        if (distance <= best_vertex_d) {
+            best_vertex_d  = distance;
+            result.vertex  = v;
+        }
+    }
+    if (result.vertex != nullptr) {
+        return result;
+    }
+
+    float best_edge_d = radius_px;
+    for (Edge* e = halfedge_mesh.edges.head; e != nullptr; e = e->next_node) {
+        Eigen::Vector2f from;
+        Eigen::Vector2f to;
+        if (!project_to_screen(
+                view_projection, display_size, e->halfedge->from->pos, from
+            )
+            || !project_to_screen(
+                view_projection, display_size, e->halfedge->inv->from->pos, to
+            )) {
+            continue;
+        }
+        const float distance = distance_to_segment_2d(cursor, from, to);
+        if (distance <= best_edge_d) {
+            best_edge_d   = distance;
+            result.edge   = e;
+        }
+    }
+    if (result.edge != nullptr) {
+        return result;
+    }
+
+    for (Face* f = halfedge_mesh.faces.head; f != nullptr; f = f->next_node) {
+        if (f->is_boundary) {
+            continue;
+        }
+        std::vector<Eigen::Vector2f> ring;
+        Halfedge*               h      = f->halfedge;
+        bool                    usable = true;
+        do {
+            Eigen::Vector2f screen;
+            if (!project_to_screen(view_projection, display_size, h->from->pos, screen)) {
+                usable = false;
+                break;
+            }
+            ring.push_back(screen);
+            h = h->next;
+        } while (h != f->halfedge);
+        if (usable && ring.size() >= 3 && point_in_polygon(cursor, ring)) {
+            result.face = f;
+            return result;
+        }
+    }
+    return result;
 }
 
 void Controller::pick_element(Ray& ray)
@@ -405,6 +540,32 @@ void Controller::pick_element(Ray& ray)
     Mesh&                  mesh = scene->selected_object->mesh;
     optional<Intersection> hit  = naive_intersect(ray, mesh, I4f);
     if (!hit.has_value()) {
+        // The ray can miss even when the cursor is visually on the mesh: a click exactly on a
+        // triangle boundary is rejected by both neighbouring triangles. Fall back to a screen-space
+        // nearest-element pick instead of clearing the selection outright.
+        const ImGuiIO&          io = ImGui::GetIO();
+        const Matrix4f          view_projection =
+            scene->main_camera.projection() * scene->main_camera.view();
+        const Eigen::Vector2f   cursor(io.MousePos.x, io.MousePos.y);
+        const Eigen::Vector2f   display_size(io.DisplaySize.x, io.DisplaySize.y);
+        const ScreenPick        picked = pick_in_screen_space(
+            *scene->halfedge_mesh, cursor, display_size, view_projection, picking_radius_pixels
+        );
+        if (picked.vertex != nullptr) {
+            logger->debug("ray missed, screen-space fallback selects vertex {}", picked.vertex->id);
+            select(picked.vertex);
+            return;
+        }
+        if (picked.edge != nullptr) {
+            logger->debug("ray missed, screen-space fallback selects edge {}", picked.edge->id);
+            select(picked.edge);
+            return;
+        }
+        if (picked.face != nullptr) {
+            logger->debug("ray missed, screen-space fallback selects face {}", picked.face->id);
+            select(picked.face);
+            return;
+        }
         unselect();
         return;
     }
@@ -466,9 +627,14 @@ void Controller::pick_element(Ray& ray)
             Vertex* v_a  = halfedge_mesh.v_pointers[a];
             Vertex* v_b  = halfedge_mesh.v_pointers[b];
             Edge*   edge = find_edge_between(v_a, v_b);
-            logger->debug("try to select edge {}", edge->id);
-            select(edge);
-            return;
+            if (edge != nullptr) {
+                logger->debug("try to select edge {}", edge->id);
+                select(edge);
+                return;
+            }
+            // The two endpoints are not joined by an edge in the halfedge mesh: fall through and
+            // select the logical face rather than guessing an unrelated edge.
+            logger->debug("no edge joins vertices {} and {}, selecting the face", v_a->id, v_b->id);
         }
     }
     // The hit point is in the interior of the triangle, or on a triangulation diagonal: select the
