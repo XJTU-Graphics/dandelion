@@ -53,7 +53,11 @@ endif()
 # workaround for MINGW which will produce relocation error due to high image base
 # the specific reason is not known
 if (MINGW)
-    target_link_options(${current_target}
-        PRIVATE -Wl,--default-image-base-low
-    )
+    # --default-image-base-low is an lld-link option; GNU ld (which the GCC
+    # toolchain uses) reports it as unrecognized, so only pass it to lld.
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        target_link_options(${current_target}
+            PRIVATE -Wl,--default-image-base-low
+        )
+    endif()
 endif ()
