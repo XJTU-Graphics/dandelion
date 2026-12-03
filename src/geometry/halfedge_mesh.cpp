@@ -357,23 +357,6 @@ void HalfedgeMesh::sync()
     logger->info("synchronization done");
 }
 
-size_t HalfedgeMesh::face_degree(size_t face_id) const
-{
-    for (const Face* f = faces.head; f != nullptr; f = f->next_node) {
-        if (f->id != face_id || f->is_boundary) {
-            continue;
-        }
-        size_t          degree = 0;
-        const Halfedge* h      = f->halfedge;
-        do {
-            ++degree;
-            h = h->next;
-        } while (h != f->halfedge);
-        return degree;
-    }
-    return 0;
-}
-
 tuple<Vector3f, Vector3f> HalfedgeMesh::halfedge_arrow_endpoints(const Halfedge* h)
 {
     Vertex* v1 = h->from;

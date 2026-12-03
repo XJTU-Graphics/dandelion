@@ -326,12 +326,6 @@ public:
     std::vector<Face*> face_order;
     /*!
      * \~chinese
-     * \brief 返回序号为 `face_id` 的非虚拟面片的顶点数（即该多边形是几边形）。
-     * \returns 面片的阶数；找不到该面片或它不存在时返回 0 。
-     */
-    std::size_t face_degree(std::size_t face_id) const;
-    /*!
-     * \~chinese
      * \brief 返回同步目标 `Mesh` 的只读引用（即最近一次 `sync()` 写入的渲染数据）。
      */
     const Mesh& source_mesh() const
