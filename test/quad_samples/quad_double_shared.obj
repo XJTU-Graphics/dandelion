@@ -1,0 +1,11 @@
+# Two quads sharing the edge (v2, v3), forming a 2x1 strip on the XY plane.
+# Expected: 4 triangles, 7 logical edges (the shared edge appears once).
+v 0.0 0.0 0.0
+v 1.0 0.0 0.0
+v 1.0 1.0 0.0
+v 0.0 1.0 0.0
+v 2.0 1.0 0.0
+v 2.0 0.0 0.0
+vn 0.0 0.0 1.0
+f 1 2 3 4
+f 2 6 5 3

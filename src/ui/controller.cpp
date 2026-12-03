@@ -1,6 +1,7 @@
 #include "controller.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 #include <array>
@@ -29,6 +30,7 @@ using std::make_unique;
 using std::monostate;
 using std::optional;
 using std::sqrt;
+using std::tan;
 using std::visit;
 
 Controller& Controller::controller()
@@ -323,6 +325,74 @@ void Controller::pick_object(Ray& ray)
     }
 }
 
+// The radius (in pixels) within which a vertex or an edge is considered to be picked.
+constexpr float picking_radius_pixels = 12.0f;
+
+// Distance from a point to the segment [a, b].
+static float distance_to_segment(const Vector3f& point, const Vector3f& a, const Vector3f& b)
+{
+    const Vector3f ab   = b - a;
+    const float    squ_length = ab.squaredNorm();
+    if (squ_length < 1e-12f) {
+        return (point - a).norm();
+    }
+    const float    t         = clamp(0.0f, 1.0f, (point - a).dot(ab) / squ_length);
+    return (point - (a + t * ab)).norm();
+}
+
+// The logical face that owns a triangle of `mesh.faces`.
+static Face* logical_face(const HalfedgeMesh& halfedge_mesh, size_t triangle_index)
+{
+    const Mesh& mesh = halfedge_mesh.source_mesh();
+    if (halfedge_mesh.triangle_to_face.size() != mesh.faces.size()
+        || halfedge_mesh.triangle_to_face.empty()) {
+        return nullptr;
+    }
+    const unsigned int face_index = halfedge_mesh.triangle_to_face[triangle_index].face;
+    if (face_index >= halfedge_mesh.face_order.size()) {
+        return nullptr;
+    }
+    return halfedge_mesh.face_order[face_index];
+}
+
+// Whether local edge `k` of a triangle (connecting local vertices k and (k + 1) % 3) is a logical
+// edge of the polygon, as opposed to a diagonal introduced by triangulation.
+static bool is_logical_edge(const HalfedgeMesh& halfedge_mesh, size_t triangle_index, size_t k)
+{
+    const Mesh& mesh = halfedge_mesh.source_mesh();
+    if (halfedge_mesh.triangle_to_face.size() != mesh.faces.size()
+        || halfedge_mesh.triangle_to_face.empty()) {
+        return true;
+    }
+    const TriangleToFace& record = halfedge_mesh.triangle_to_face[triangle_index];
+    const unsigned int    face_index = record.face;
+    if (face_index >= mesh.polygons.size()) {
+        return true;
+    }
+    const size_t       degree       = mesh.polygons[face_index].size();
+    const unsigned int local_first  = record.local_vertices[k];
+    const unsigned int local_second = record.local_vertices[(k + 1) % 3];
+    if (degree < 3) {
+        return true;
+    }
+    const size_t difference = (local_first + degree - local_second) % degree;
+    // Two local vertices are adjacent on the polygon iff their indices differ by 1 modulo degree.
+    return difference == 1 || difference == degree - 1;
+}
+
+// Find the edge connecting two vertices that are known to be adjacent.
+static Edge* find_edge_between(Vertex* a, Vertex* b)
+{
+    Halfedge* h = a->halfedge;
+    do {
+        if (h->inv->from == b) {
+            return h->edge;
+        }
+        h = h->inv->next;
+    } while (h != a->halfedge);
+    return a->halfedge->edge;
+}
+
 void Controller::pick_element(Ray& ray)
 {
     if (scene->halfedge_mesh == nullptr) {
@@ -334,58 +404,110 @@ void Controller::pick_element(Ray& ray)
     );
     Mesh&                  mesh = scene->selected_object->mesh;
     optional<Intersection> hit  = naive_intersect(ray, mesh, I4f);
-    if (hit.has_value()) {
-        size_t                 face_index       = hit.value().face_index;
-        Vector3f&              w                = hit.value().barycentric_coord;
-        array<unsigned int, 3> indices          = mesh.faces[face_index];
-        size_t                 max_weight_index = 0;
-        size_t                 min_weight_index = 0;
-        logger->debug("hit face {} with barycentric coordinates {:.3f}", face_index, w);
-        for (size_t i = 1; i < 3; ++i) {
-            if (w(i) > w(max_weight_index)) {
-                max_weight_index = i;
-            }
-            if (w(i) < w(min_weight_index)) {
-                min_weight_index = i;
-            }
-        }
-        if (w(max_weight_index) > 0.9f) {
-            const size_t selected_vertex_index = indices[max_weight_index];
-            logger->debug(
-                "try to select vertex {}",
-                scene->halfedge_mesh->v_pointers[selected_vertex_index]->id
-            );
-            select(scene->halfedge_mesh->v_pointers[selected_vertex_index]);
-            return;
-        } else if (w(min_weight_index) < 0.1f) {
-            const size_t index1 = indices[(min_weight_index + 1) % 3];
-            const size_t index2 = indices[(min_weight_index + 2) % 3];
-            Vertex*      v1     = scene->halfedge_mesh->v_pointers[index1];
-            Vertex*      v2     = scene->halfedge_mesh->v_pointers[index2];
-            Halfedge*    h      = v1->halfedge;
-            while (h->inv->from != v2) {
-                h = h->inv->next;
-            };
-            if (w(min_weight_index) > 0.05f) {
-                logger->debug("try to select halfedge {}", h->id);
-                select(h);
-            } else {
-                logger->debug("try to select edge {}", h->edge->id);
-                select(h->edge);
-            }
-            return;
-        }
-        Vertex*   v1 = scene->halfedge_mesh->v_pointers[indices[0]];
-        Vertex*   v2 = scene->halfedge_mesh->v_pointers[indices[1]];
-        Halfedge* h  = v1->halfedge;
-        while (h->inv->from != v2) {
-            h = h->inv->next;
-        };
-        logger->debug("try to select face {}", h->face->id);
-        select(h->face);
+    if (!hit.has_value()) {
+        unselect();
         return;
     }
-    unselect();
+    const Intersection& isect             = hit.value();
+    const size_t        triangle_index    = isect.face_index;
+    const array<unsigned int, 3>& triangle = mesh.faces[triangle_index];
+    const Vector3f hit_point              = ray.origin + isect.t * ray.direction;
+    logger->debug("hit triangle {} with barycentric coordinates {:.3f}", triangle_index,
+                  isect.barycentric_coord);
+    // The picking tolerance is a radius in pixels, converted into world space at the depth of the
+    // hit point, so that it corresponds to the same visual width regardless of the camera zoom.
+    const float tolerance = picking_tolerance_pixels(isect.t);
+
+    // Ask with a geometric distance instead of the barycentric coordinates: the vertex and the
+    // edge (if any) closest to the hit point decide whether a vertex, an edge or the face is
+    // picked.
+    HalfedgeMesh&  halfedge_mesh = *scene->halfedge_mesh;
+    const Vector3f v0            = mesh.positions[triangle[0]];
+    const Vector3f v1            = mesh.positions[triangle[1]];
+    const Vector3f v2            = mesh.positions[triangle[2]];
+    const array<Vector3f, 3> corners = {v0, v1, v2};
+    // Pick the closest vertex of the triangle.
+    size_t closest_corner   = 0;
+    float  closest_corner_d = (hit_point - corners[0]).norm();
+    for (size_t i = 1; i < 3; ++i) {
+        const float distance = (hit_point - corners[i]).norm();
+        if (distance < closest_corner_d) {
+            closest_corner   = i;
+            closest_corner_d = distance;
+        }
+    }
+    // Pick the closest edge of the triangle. Local edge i joins corners[i] and corners[(i + 1) % 3],
+    // so the scan must start at edge 0 = (c0, c1).
+    size_t local_edge       = 0;
+    float  closest_edge_d   = distance_to_segment(hit_point, corners[0], corners[1]);
+    for (size_t i = 1; i < 3; ++i) {
+        const float distance = distance_to_segment(hit_point, corners[i], corners[(i + 1) % 3]);
+        if (distance < closest_edge_d) {
+            local_edge     = i;
+            closest_edge_d = distance;
+        }
+    }
+    // A vertex is checked first with its own radius: a corner is always adjacent to two edges, so
+    // comparing the corner distance against the edge distance would make vertices nearly
+    // unpickable. Then an edge wins over the face.
+    if (closest_corner_d <= tolerance) {
+        Vertex* vertex = halfedge_mesh.v_pointers[triangle[closest_corner]];
+        logger->debug("try to select vertex {}", vertex->id);
+        select(vertex);
+        return;
+    }
+    if (closest_edge_d <= tolerance) {
+        const size_t a = triangle[local_edge];
+        const size_t b = triangle[(local_edge + 1) % 3];
+        // The diagonal introduced by triangulating a polygon is not a logical edge; clicking on it
+        // selects the logical face containing it instead.
+        if (is_logical_edge(halfedge_mesh, triangle_index, local_edge)) {
+            Vertex* v_a  = halfedge_mesh.v_pointers[a];
+            Vertex* v_b  = halfedge_mesh.v_pointers[b];
+            Edge*   edge = find_edge_between(v_a, v_b);
+            logger->debug("try to select edge {}", edge->id);
+            select(edge);
+            return;
+        }
+    }
+    // The hit point is in the interior of the triangle, or on a triangulation diagonal: select the
+    // logical face that owns the triangle.
+    Face* face = logical_face(halfedge_mesh, triangle_index);
+    if (face == nullptr) {
+        unselect();
+        return;
+    }
+    logger->debug("try to select face {}", face->id);
+    select(face);
+}
+
+float Controller::picking_tolerance_pixels(float depth) const
+{
+    // The vertical extent of the view at `depth` is 2 * depth * tan(fov_y / 2); it is covered by
+    // `window_height` pixels, so one pixel corresponds to that extent divided by the height.
+    const float half_extent = depth * std::tan(0.5f * radians(scene->main_camera.fov_y_degrees));
+    const float height      = std::max(1.0f, window_height);
+    return 2.0f * half_extent / height * picking_radius_pixels;
+}
+
+void Controller::select_face(Face* face)
+{
+    scene->selected_element = face;
+    // A face is a polygon, so its highlight is triangulated around its first vertex.
+    Halfedge* h        = face->halfedge;
+    size_t    n_vertex = 0;
+    do {
+        scene->highlighted_element.positions.emplace_back(h->from->pos);
+        ++n_vertex;
+        h = h->next;
+    } while (h != face->halfedge);
+    for (size_t i = 1; i + 1 < n_vertex; ++i) {
+        scene->highlighted_element.faces.push_back(
+            {static_cast<unsigned int>(0), static_cast<unsigned int>(i),
+             static_cast<unsigned int>(i + 1)}
+        );
+    }
+    scene->highlighted_element.modified = true;
 }
 
 void Controller::select_object(Object* object)
@@ -417,20 +539,6 @@ void Controller::select_edge(Edge* edge)
     scene->highlighted_element.positions.emplace_back(v1->pos);
     scene->highlighted_element.positions.emplace_back(v2->pos);
     scene->highlighted_element.edges.push_back({0u, 1u});
-    scene->highlighted_element.modified = true;
-}
-
-void Controller::select_face(Face* face)
-{
-    scene->selected_element = face;
-    const Halfedge* h       = face->halfedge;
-    const Vertex*   v;
-    do {
-        v = h->from;
-        scene->highlighted_element.positions.emplace_back(v->pos);
-        h = h->next;
-    } while (h != face->halfedge);
-    scene->highlighted_element.faces.push_back({0u, 1u, 2u});
     scene->highlighted_element.modified = true;
 }
 

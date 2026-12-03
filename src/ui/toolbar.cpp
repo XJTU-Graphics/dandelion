@@ -110,6 +110,10 @@ void Toolbar::switch_mode(WorkingMode target_mode, Scene& scene)
     {
         if (scene.selected_object) {
             scene.halfedge_mesh = make_unique<HalfedgeMesh>(*scene.selected_object);
+            // The halfedge mesh starts out unmodified, but the render data still has to be
+            // synchronized once so that the triangle -> logical face mapping used by picking is
+            // available as soon as modeling mode is entered.
+            scene.halfedge_mesh->modified = true;
         }
         break;
     }

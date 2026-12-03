@@ -1,0 +1,10 @@
+# A mesh mixing one quad and one triangle that share the edge (v2, v3).
+# Expected: 3 triangles (quad -> 2, triangle -> 1), 5 logical edges.
+v 0.0 0.0 0.0
+v 1.0 0.0 0.0
+v 1.0 1.0 0.0
+v 0.0 1.0 0.0
+v 2.0 0.0 0.0
+vn 0.0 0.0 1.0
+f 1 2 3 4
+f 2 5 3
