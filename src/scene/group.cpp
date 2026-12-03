@@ -16,6 +16,7 @@
 
 #include "../utils/logger.h"
 #include "../utils/json_serialize.hpp"
+#include "../geometry/triangulate.h"
 
 using Eigen::Vector3f;
 using std::array;
@@ -42,10 +43,13 @@ Group::Group(const string& group_name) : name(group_name)
 bool Group::load_models(const string& file_path)
 {
     Assimp::Importer importer;
-    const aiScene*   scene = importer.ReadFile(
-        file_path, aiProcess_CalcTangentSpace | aiProcess_Triangulate
-                       | aiProcess_JoinIdenticalVertices | aiProcess_GenSmoothNormals
-                       | aiProcess_DropNormals
+    // Note: `aiProcess_Triangulate` is deliberately *not* requested. Triangulating at import time
+    // would destroy the mesh's logical topology (a quad would already be two triangles here), so
+    // polygon faces are preserved and triangulated later, with the logical face recorded for each
+    // produced triangle.
+    const aiScene* scene = importer.ReadFile(
+        file_path, aiProcess_CalcTangentSpace | aiProcess_JoinIdenticalVertices
+                       | aiProcess_GenSmoothNormals | aiProcess_DropNormals
     );
     if (scene == nullptr)
         return false;
@@ -87,19 +91,27 @@ bool Group::load_models(const string& file_path)
             object_normals.emplace_back(normal.x, normal.y, normal.z);
         }
         // Load faces into the object's GL::Mesh.
+        unsigned int logical_face_id = 0;
         for (unsigned int face_id = 0; face_id < n_faces; ++face_id) {
             const size_t vertices_per_face = faces[face_id].mNumIndices;
-            // Skip non-triangle faces.
-            if (vertices_per_face > 3) {
-                logger->warn("face {} in file has more than 3 vertices, skipped", face_id);
+            // Degenerate faces (fewer than 3 indices) cannot form a polygon.
+            if (vertices_per_face < 3) {
+                logger->warn(
+                    "face {} in file has fewer than 3 vertices ({}), skipped", face_id,
+                    vertices_per_face
+                );
                 continue;
             }
-            array<unsigned int, 3> f;
+            vector<unsigned int> polygon;
+            polygon.reserve(vertices_per_face);
             for (unsigned int current_vertex = 0; current_vertex < vertices_per_face;
                  ++current_vertex) {
                 const unsigned int vertex_id = faces[face_id].mIndices[current_vertex];
-                f[current_vertex]            = vertex_id;
+                polygon.push_back(vertex_id);
 
+                // Collect the boundary edges of the polygon. These are the *logical* edges of the
+                // mesh: the diagonals introduced by triangulation are never added here, so the
+                // wireframe in modeling mode does not show them.
                 const unsigned int next_vertex_id =
                     faces[face_id].mIndices[(current_vertex + 1) % vertices_per_face];
                 const unsigned int id_less               = std::min(vertex_id, next_vertex_id);
@@ -110,7 +122,20 @@ bool Group::load_models(const string& file_path)
                 exist_edges.insert(e);
                 object_edges.push_back({id_less, id_greater});
             }
-            object_faces.emplace_back(std::move(f));
+            // A polygon face is kept as an n-gon in `mesh.polygons` (the logical topology, so a
+            // quad stays a quad when the mesh enters modeling mode) and triangulated into
+            // `mesh.faces` for rendering, with the logical face index recorded per triangle.
+            const vector<std::array<unsigned int, 3>> triangles = triangulate_polygon(polygon);
+            if (triangles.empty()) {
+                logger->warn("face {} in file could not be triangulated, skipped", face_id);
+                continue;
+            }
+            object.mesh.polygons.push_back(polygon);
+            for (const std::array<unsigned int, 3>& tri: triangles) {
+                object_faces.push_back(tri);
+                object.mesh.face_of_triangle.push_back(logical_face_id);
+            }
+            ++logical_face_id;
         }
         object.mesh.modified = true;
         // Load material if it exists.
