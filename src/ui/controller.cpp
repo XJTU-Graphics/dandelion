@@ -447,10 +447,11 @@ void Controller::pick_element(Ray& ray)
             closest_edge_d = distance;
         }
     }
-    // A vertex is checked first with its own radius: a corner is always adjacent to two edges, so
-    // comparing the corner distance against the edge distance would make vertices nearly
-    // unpickable. Then an edge wins over the face.
-    if (closest_corner_d <= tolerance) {
+    // A vertex is checked first with its own, larger radius: a corner is always adjacent to two
+    // edges, so with a single shared radius the corner distance is almost never the smaller of the
+    // two and vertices would be practically unpickable. Then an edge wins over the face.
+    const float vertex_tolerance = 1.5f * tolerance;
+    if (closest_corner_d <= vertex_tolerance) {
         Vertex* vertex = halfedge_mesh.v_pointers[triangle[closest_corner]];
         logger->debug("try to select vertex {}", vertex->id);
         select(vertex);

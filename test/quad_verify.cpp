@@ -124,6 +124,23 @@ int main()
         }
         check(mapping_ok, "face_of_triangle maps each triangle to the correct logical face");
 
+        // Data-contract invariant: the number of triangles must equal the sum of (n - 2) over all
+        // logical polygons, and the per-triangle mapping must have exactly that length.
+        {
+            long long expected_triangles = 0;
+            for (const std::vector<unsigned int>& polygon: mesh.polygons) {
+                expected_triangles += static_cast<long long>(polygon.size()) - 2;
+            }
+            check_eq(
+                expected_triangles, static_cast<long long>(mesh.faces.size()),
+                "invariant sum(n-2) == faces.size()"
+            );
+            check_eq(
+                static_cast<long long>(mesh.face_of_triangle.size()),
+                static_cast<long long>(mesh.faces.size()), "invariant face_of_triangle.size() == faces.size()"
+            );
+        }
+
         // No triangulation diagonal may appear among the logical edges.
         bool no_diagonal = true;
         for (size_t f = 0; f < mesh.polygons.size(); ++f) {
