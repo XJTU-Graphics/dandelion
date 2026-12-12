@@ -151,6 +151,11 @@ switch ($Action) {
     }
     'shot' {
         if ($Out -eq '') { Write-Output 'NO_OUT'; exit 5 }
+        # Raise the window first: another application may otherwise be covering the capture area.
+        [void][GuiDrive]::ShowWindow($hwnd, 9)
+        [void][GuiDrive]::BringWindowToTop($hwnd)
+        [void][GuiDrive]::SetForegroundWindow($hwnd)
+        Start-Sleep -Milliseconds 700
         $r = New-Object GuiDrive+RECT; [void][GuiDrive]::GetWindowRect($hwnd, [ref]$r)
         $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top
         if ($w -le 0 -or $h -le 0) { Write-Output 'BAD_RECT'; exit 4 }
