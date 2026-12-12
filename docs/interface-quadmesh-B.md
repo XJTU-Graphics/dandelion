@@ -319,20 +319,20 @@ polygons（n 边形环，真源）
 - 修复：顶点单独使用 `1.5f * tolerance`（现 `controller.cpp:614-615`）。
 - 实测：角 1/3/4 均正确选中顶点；角 2 仍失败。**后续在 `d36343e` 中查明角 2 的根因不是容差，而是两套判定机制互相切换**，已由"屏幕空间优先"一并修复（四角现全部通过）。
 
-### D2｜离开建模模式清空选中，导致重入无法构建半边网格（**需 C 确认的产品语义**）
+### D2｜离开建模模式清空选中，导致重入无法构建半边网格 —— **已修复 @ `bfd4e01`**
 
-- 位置：`Controller::unselect()` 在 `controller.cpp:298-300`：
+- 原问题：位置 `Controller::unselect()` 在 `controller.cpp:298-300`：
   ```cpp
   if (mode != WorkingMode::MODEL) {
       scene->selected_object = nullptr;
   }
   ```
-  而 `Toolbar::switch_mode` 只在 `scene.selected_object` 非空时构建（`toolbar.cpp:111-117`），且末尾会调用 `on_selection_canceled()`（`toolbar.cpp:122-123`）。
-- 现象：不重新选中物体、直接离开再进 Model，面板显示 `No halfedge mesh has been built yet`（`evidence/round3/` 中该轮截图）。
-- **这是与 C 的对接点：请 C 拍板产品语义**——离开建模模式后，物体是否应保持选中？
-  - 方案 ①（保持选中）：`switch_mode` 里先保存 `Object* saved = scene.selected_object;` 再调用 `on_selection_canceled()`，用 `saved` 构建；或让 `unselect()` 离开 MODEL 时不清 `selected_object`。
-  - 方案 ②（要求用户重选）：保持现状，但需要在 UI 上明确提示"请先在 Layout 里重新选中物体"，否则用户会以为建模模式坏了。
-- 现状验证：T4 采用"每轮重新选中物体"后 3 轮均正常（4 条逻辑边）。
+  而 `Toolbar::switch_mode` 只在 `scene.selected_object` 非空时构建，且末尾会调用 `on_selection_canceled()`。于是不重新选中物体、直接离开再进 Model，面板显示 `No halfedge mesh has been built yet`（`evidence/round3/` 中该轮截图）。
+- 修复：C1 方案①，退出建模模式时**保留选中的物体**；`bfd4e01` 在 `Toolbar::switch_mode` 里于 `on_selection_canceled()` 之后恢复 `scene.selected_object`，因此重入建模模式一定能构建半边网格，**不再出现 `No halfedge mesh has been built yet`**。
+- 同一提交还解决了元素选中：离开 MODEL 会销毁半边网格，`Vertex*` / `Edge*` / `Face*` 随即悬垂，所以选中态以**网格级下标**（顶点下标 / 边两端点下标 / `Mesh::polygons` 下标）记录在 `Toolbar::ElementBookmark` 中，重入建模模式、网格重建后再解析回指针并自动恢复选中。注意元素 **id 会变**（id 由全局计数器分配，重建后重新编号），身份由下标保证。
+- 新语义小结：**退出建模模式保留选中的物体；重入建模模式自动恢复该元素（面/边/顶点）的选中态。**
+- 实测（`evidence/round6/`）：面、顶点、边三类往返均恢复到同一元素（Position 读数一致）；几何修改后再往返仍指向同一被移动顶点；纯三角基线不退化。
+- 残留：半边（`const Halfedge*`）选中未纳入书签，切走再切回会丢失，见第 9 节 B 类。
 
 ### D3｜点在边/顶点线上会整体漏检（归 B）—— **已修复 @ `ae4296e`**
 
@@ -402,8 +402,8 @@ polygons（n 边形环，真源）
 ### 8.3 里程碑风险（对照计划书）
 
 - 12/2 定接口：**已过**，本文即补交的接口文档。
-- 12/6 首次集成：还剩 3 天。当前 B 分支已有 5 个提交（`bad3940`…`4ef7d8c`），可编译、`dandelion.exe` 可运行，但 T1/T3 未全过（D1/D3），T4 的"直接重入"未过（D2 待 C 定）。
-- 12/13 功能冻结：D1/D3 属拾取层内部、改动小；D2 需 C 的语义决定，建议在 12/6 集成前定下来。
+- 12/6 首次集成：当前 B 分支可编译、`dandelion.exe` 可运行；拾取层的 D1/D3 与选中语义的 D2 均已修复。
+- 12/13 功能冻结：拾取层（D1/D3）与选中保留（D2）已在本分支闭合，逐项证据见第 9/10 节与 `evidence/round4`–`round6`。
 
 ---
 
@@ -426,15 +426,19 @@ polygons（n 边形环，真源）
 | 重复进出建模模式（每轮重选物体）不退化 | `T4_第1/2/3轮进出Model.png` |
 | 纯三角模型线框与面拾取（重心 0.67/0.33 精确） | `T5_纯三角_Model线框.png`、`evidence/round4/T5r_纯三角_面拾取.png` |
 | 混合模型显示与线框（共享边只画一次） | `T6_混合模型_显示.png`、`T6_混合模型_Model线框.png` |
+| 退出建模模式保留选中、重入自动恢复（面 / 顶点 / 边） | `evidence/round6/R1_面_切走前.png`→`R1_面_切回后.png`、`R2_顶点_切走前/切回后.png`、`R2_边_切走前/切回后.png` |
+| 几何修改后往返仍指向同一元素（不重选物体） | `evidence/round6/R3_几何修改后.png`→`R3_修改后切回.png`（顶点 x=0.76 保持不变） |
+| 纯三角样例的选中往返不退化 | `evidence/round6/R5_纯三角_切走前.png`→`R5_纯三角_切回后.png` |
 
 ### B. 未实测 / 未通过
 
 | 项 | 状态 | 原因 |
 |---|---|---|
 | 顶点拾取的"远近手感一致" | **未实测** | 未做近远两组对比 |
-| 直接重入 Model（不重选物体） | **未通过** | D2（待 C 定语义，本轮未动） |
 | 纯三角模型的顶点/边拾取与顶点移动 | **未实测** | 本轮只回归了纯三角的面拾取 |
 | 重叠几何的拾取前后关系 | **未支持** | 屏幕空间判定不带深度（见 4.0 风险） |
+| 半边选中在模式往返后丢失 | **未支持** | `ElementBookmark` 只记录顶点/边/面，不记录 `const Halfedge*`；离开建模模式后该选中不再恢复（`bfd4e01`） |
+| 拓扑修改后的书签解析 | **未实测** | Split / Collapse / Loop Subdivide 会改变元素下标，书签按下标解析，可能指向不同元素；R3 只覆盖了几何修改（`bfd4e01`） |
 | 保存/重载四边面 | **未实现** | 属 A；方案见 `docs/save-quadmesh-plan.md` |
 | BVH 在建模模式后重建 | **未实现** | 见 8.1 |
 
@@ -442,7 +446,7 @@ polygons（n 边形环，真源）
 
 1. **半边拾取不再由鼠标产生**（见 4.4）。
 2. `pick_element` 走 `naive_intersect` 全遍历，**未接 BVH**（`controller.cpp:406`）；BVH 作为后续优化项。
-3. `HalfedgeMesh::face_degree()`（`halfedge.h:332`）在拾取改写后已无调用点，属可清理的死代码。
+3. `HalfedgeMesh::face_degree()` 已在 `d431367` 中删除（当时已无调用点），本文件早期版本称其"可清理"的说法已过时。
 4. `build/dandelion.log` 是 4096 字节分块缓冲，尾部常被截断，**不适合做逐次行为的取证依据**；本文所有结论均以面板显示与截图为准。
 
 ---
@@ -500,6 +504,8 @@ polygons（n 边形环，真源）
 | `test/quad_verify.cpp` | harness 增加 `sum(n-2)==faces.size()` 与映射长度不变量 | `8fdfb93` |
 | `src/geometry/halfedge.h`、`halfedge_mesh.cpp` | 删除无调用点的 `face_degree()`（E6） | `d431367` |
 | `src/ui/toolbar.cpp` | 进入模型模式时置 `modified = true`，保证首帧同步 | `4ef7d8c` |
+| `src/ui/toolbar.h`、`src/ui/toolbar.cpp` | 退出建模模式保留选中物体；元素选中以网格下标书签记录，重入时自动恢复（C1 方案①） | `bfd4e01` |
+| `evidence/round6/` | 选中保留的 R1/R2/R3/R5 截图证据 | `f3a93e5` |
 | `src/utils/ray.cpp` | `naive_intersect` / `generate_ray` 实现（**仅 headless harness 使用**，见下） | `1b2440f` |
 | `CompilerFlags.cmake` | 链接选项只给 lld | `bad3940` |
 
@@ -507,8 +513,19 @@ polygons（n 边形环，真源）
 
 ---
 
-## 12. 需要 A / C 回复的三件事
+## 12. 需要 A / C 回复的两件事
 
-1. **A**：确认接受"移除 `aiProcess_Triangulate`、多边形在 B 侧剖分"的导入方案；确认保存改造按第 7 节执行。
-2. **C**：对 D2 的产品语义拍板（离开建模模式后是否保持物体选中）；确认是否在退出建模模式时补 `rebuild_BVH()`。
-3. **A/C**：确认合并顺序（建议先 A 后 B），以及第 8.2 节列出的五个冲突点由谁负责合并。
+1. **A**：确认接受"移除 `aiProcess_Triangulate`、多边形在 B 侧剖分"的导入方案；确认保存改造按第 7 节执行（保存归 A，本分支不代做）。
+2. **A/C**：确认合并顺序（建议先 A 后 B），以及第 8.2 节列出的五个冲突点由谁负责合并。
+
+---
+
+## 13. 涉及半边构造函数与 `sync()` 的提交清单
+
+供组长核对（本分支所有触碰半边网格构建/同步路径的提交）：
+
+| 提交 | 触及点 | 是否修改 `sync()` / 构造函数本体 |
+|---|---|---|
+| `4f778ef` | `HalfedgeMesh` 构造函数按 n 边形构建；`sync()` 写出 `polygons` / `triangle_to_face` / `face_order` | **是**（两者本体均有修改） |
+| `4ef7d8c` | `switch_mode` 构造半边网格后置 `modified = true` | 否（仅置标志位） |
+| `bfd4e01` | `switch_mode` 在构造半边网格后**显式调用一次** `halfedge_mesh->sync()`，因为恢复书签需要 `face_order` | **否**：只触及 `sync()` 的**调用时机**，`sync()` 与 `HalfedgeMesh` 构造函数本体一行未改 |
