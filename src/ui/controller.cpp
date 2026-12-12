@@ -538,34 +538,40 @@ void Controller::pick_element(Ray& ray)
         scene->selected_object->id
     );
     Mesh&                  mesh = scene->selected_object->mesh;
+    // Screen space is authoritative for *which element* is picked.
+    //
+    // The ray path below is kept only for depth-dependent bookkeeping, but it must not decide the
+    // element: the ray is built from an image plane whose distance does not match the preview
+    // camera, so its hit point can land on a completely different triangle (observed: clicking the
+    // top-right corner resolved to the interior of the quad, while the identical pixel picked a
+    // vertex or an edge depending on a few pixels). The screen-space search below projects with the
+    // same camera the viewport uses and therefore agrees with what the user sees.
+    const ImGuiIO&        io = ImGui::GetIO();
+    const Matrix4f        view_projection = scene->main_camera.projection() * scene->main_camera.view();
+    const Eigen::Vector2f cursor(io.MousePos.x, io.MousePos.y);
+    const Eigen::Vector2f display_size(io.DisplaySize.x, io.DisplaySize.y);
+    const ScreenPick      screen_pick = pick_in_screen_space(
+        *scene->halfedge_mesh, cursor, display_size, view_projection, picking_radius_pixels
+    );
+    if (screen_pick.vertex != nullptr) {
+        logger->debug("screen-space pick selects vertex {}", screen_pick.vertex->id);
+        select(screen_pick.vertex);
+        return;
+    }
+    if (screen_pick.edge != nullptr) {
+        logger->debug("screen-space pick selects edge {}", screen_pick.edge->id);
+        select(screen_pick.edge);
+        return;
+    }
+    if (screen_pick.face != nullptr) {
+        logger->debug("screen-space pick selects face {}", screen_pick.face->id);
+        select(screen_pick.face);
+        return;
+    }
+
     optional<Intersection> hit  = naive_intersect(ray, mesh, I4f);
     if (!hit.has_value()) {
-        // The ray can miss even when the cursor is visually on the mesh: a click exactly on a
-        // triangle boundary is rejected by both neighbouring triangles. Fall back to a screen-space
-        // nearest-element pick instead of clearing the selection outright.
-        const ImGuiIO&          io = ImGui::GetIO();
-        const Matrix4f          view_projection =
-            scene->main_camera.projection() * scene->main_camera.view();
-        const Eigen::Vector2f   cursor(io.MousePos.x, io.MousePos.y);
-        const Eigen::Vector2f   display_size(io.DisplaySize.x, io.DisplaySize.y);
-        const ScreenPick        picked = pick_in_screen_space(
-            *scene->halfedge_mesh, cursor, display_size, view_projection, picking_radius_pixels
-        );
-        if (picked.vertex != nullptr) {
-            logger->debug("ray missed, screen-space fallback selects vertex {}", picked.vertex->id);
-            select(picked.vertex);
-            return;
-        }
-        if (picked.edge != nullptr) {
-            logger->debug("ray missed, screen-space fallback selects edge {}", picked.edge->id);
-            select(picked.edge);
-            return;
-        }
-        if (picked.face != nullptr) {
-            logger->debug("ray missed, screen-space fallback selects face {}", picked.face->id);
-            select(picked.face);
-            return;
-        }
+        // Nothing near the cursor and the ray missed as well: clear the selection.
         unselect();
         return;
     }
