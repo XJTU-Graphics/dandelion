@@ -1,6 +1,8 @@
 #include "group.h"
 
+#include <algorithm>
 #include <set>
+#include <span>
 #include <utility>
 #include <format>
 #include <vector>
@@ -224,7 +226,7 @@ bool Group::save_models(const string& file_path)
 
     // create a mesh for each object
     scene.mNumMeshes = static_cast<unsigned int>(num_objects);
-    scene.mMeshes    = new aiMesh*[num_objects];
+    scene.mMeshes    = new aiMesh*[num_objects]{};
     for (size_t i = 0; i < num_objects; ++i) {
         const auto& object  = objects[i];
         auto*       ai_mesh = scene.mMeshes[i] = new aiMesh();
@@ -249,18 +251,31 @@ bool Group::save_models(const string& file_path)
             ai_mesh->mNormals[vertex_id]  = {normal.x(), normal.y(), normal.z()};
         }
 
-        // transfer faces (detecting and transfering loose edges is not necessary)
-        size_t num_faces = object->mesh.faces.size();
+        // Export the logical face rings. Legacy meshes provide only triangles.
+        const Mesh& mesh = object->mesh;
+        const bool has_polygons = !mesh.polygons.empty();
+        const size_t num_faces = has_polygons ? mesh.polygons.size() : mesh.faces.size();
         logger->debug("transfering {} faces", num_faces);
         ai_mesh->mNumFaces = static_cast<unsigned int>(num_faces);
         ai_mesh->mFaces    = new aiFace[num_faces];
         for (size_t face_id = 0; face_id < num_faces; ++face_id) {
-            auto face                            = object->mesh.faces[face_id];
-            ai_mesh->mFaces[face_id].mNumIndices = 3;
-            ai_mesh->mFaces[face_id].mIndices    = new unsigned int[3]{
-                static_cast<unsigned int>(face[0]), static_cast<unsigned int>(face[1]),
-                static_cast<unsigned int>(face[2])
+            const auto vertices = has_polygons
+                ? std::span<const unsigned int>(mesh.polygons[face_id])
+                : std::span<const unsigned int>(mesh.faces[face_id]);
+            const auto invalid_index = [num_vertices](unsigned int index) {
+                return index >= num_vertices;
             };
+            if (vertices.size() < 3 || std::any_of(vertices.begin(), vertices.end(), invalid_index)) {
+                logger->error("object {} has invalid vertex indices in face {}", object->id, face_id);
+                return false;
+            }
+
+            aiFace& face     = ai_mesh->mFaces[face_id];
+            face.mNumIndices = static_cast<unsigned int>(vertices.size());
+            face.mIndices    = new unsigned int[vertices.size()];
+            std::copy(vertices.begin(), vertices.end(), face.mIndices);
+            ai_mesh->mPrimitiveTypes |=
+                vertices.size() == 3 ? aiPrimitiveType_TRIANGLE : aiPrimitiveType_POLYGON;
         }
     }
 
