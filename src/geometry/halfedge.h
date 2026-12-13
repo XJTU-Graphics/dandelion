@@ -14,6 +14,7 @@
 
 #include "../utils/linked_list.hpp"
 #include "../scene/object.h"
+#include "triangulate.h"
 
 /*!
  * \file geometry/halfedge.h
@@ -308,6 +309,29 @@ public:
     LinkedList<Face> faces;
     /*! \~chinese 将 `Mesh` 使用的顶点索引映射为半边网格中的顶点指针。 */
     std::vector<Vertex*> v_pointers;
+    /*!
+     * \~chinese
+     * \brief 同步到 `Mesh` 后，每个三角形所属逻辑面片的记录。
+     *
+     * 与 `mesh.faces` 一一对应（下标相同），由 `sync()` 与 `mesh.faces` 成对写入。
+     * `TriangleToFace::face` 是 `mesh.polygons` 的下标；`local_vertices` 是三角形三个顶点在
+     * 该多边形顶点环中的局部下标。局部边 (k, k+1) 只有在 k 与 k+1 相邻时才是逻辑边，
+     * 否则就是剖分产生的对角线。
+     */
+    std::vector<TriangleToFace> triangle_to_face;
+    /*!
+     * \~chinese
+     * \brief 逻辑面片序号到 `Face*` 的对照表，下标与 `Mesh::polygons` 一致。
+     */
+    std::vector<Face*> face_order;
+    /*!
+     * \~chinese
+     * \brief 返回同步目标 `Mesh` 的只读引用（即最近一次 `sync()` 写入的渲染数据）。
+     */
+    const Mesh& source_mesh() const
+    {
+        return mesh;
+    }
     /*! \~chinese 半边网格被修改后置为 `true`，表示需要同步到参照 mesh。 */
     bool modified;
     /*! \~chinese 在创建半边网格时设置，如果创建正常则为 `std::nullopt`。 */

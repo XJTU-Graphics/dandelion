@@ -57,6 +57,18 @@ private:
 
     /*! \~chinese 切换工作模式，清理上一个模式的临时数据。 */
     void switch_mode(WorkingMode target_mode, Scene& scene);
+    /*!
+     * \~chinese
+     * \brief 在销毁半边网格之前，把当前选中的元素记成网格级下标。
+     * \param scene 当前场景
+     */
+    void remember_element(const Scene& scene);
+    /*!
+     * \~chinese
+     * \brief 半边网格重建之后，按记住的下标把选中态恢复到同一元素上。
+     * \param scene 当前场景
+     */
+    void restore_element(Scene& scene);
     /*! \~chinese 将场景层次结构展示为一个树形列表。 */
     void scene_hierarchies(Scene& scene);
     /*! \~chinese 显示标签分别为 x, y, z 的三个 `ImGui::DragFloat` 控件。 */
@@ -76,6 +88,32 @@ private:
     WorkingMode& mode;
     /*! \~chinese 工具栏需要了解当前被选中的元素才能显示相应的操作。 */
     const SelectableType& selected_element;
+    /*!
+     * \~chinese
+     * \brief 记录建模模式下选中的元素，用于跨模式切换保留选中态。
+     *
+     * 离开建模模式时半边网格会被销毁，`Vertex*` / `Edge*` / `Face*` 随即悬垂，因此不能直接保存
+     * 指针。这里保存的是**网格级下标**，切回建模模式、半边网格重建之后再解析回指针。
+     */
+    struct ElementBookmark
+    {
+        /*! \~chinese 被记住的元素类别。 */
+        enum class Kind
+        {
+            None,
+            Vertex,
+            Edge,
+            Face
+        };
+        /*! \~chinese 元素类别。 */
+        Kind kind = Kind::None;
+        /*! \~chinese 顶点下标；边为第一个端点；面为 `Mesh::polygons` 下标。 */
+        unsigned int first = 0;
+        /*! \~chinese 边的第二个端点，其它类别未使用。 */
+        unsigned int second = 0;
+    };
+    /*! \~chinese 上一次离开建模模式时记住的元素选中。 */
+    ElementBookmark saved_element;
     /*! \~chinese 用于在渲染模式下展示渲染结果的 OpenGL 纹理描述符。 */
     unsigned int gl_rendered_texture;
 };

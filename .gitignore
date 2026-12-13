@@ -46,3 +46,8 @@ deps/dandelion-*.lib
 
 # For Doxygen ------------------------------------
 docs/build/
+
+# Runtime artefacts -------------------------------
+dandelion.log
+# GUI test evidence is committed on purpose (grading evidence); only scratch shots are ignored
+evidence/_*

@@ -1,0 +1,8 @@
+# A single quad, on the XY plane, counterclockwise when viewed from +Z.
+# It must be triangulated into 2 triangles along the diagonal (v0, v2).
+v 0.0 0.0 0.0
+v 1.0 0.0 0.0
+v 1.0 1.0 0.0
+v 0.0 1.0 0.0
+vn 0.0 0.0 1.0
+f 1 2 3 4
