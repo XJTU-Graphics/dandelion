@@ -10,7 +10,9 @@ using std::array;
 
 // -------------------- Mesh --------------------
 Mesh::Mesh(const Mesh& other) :
-    positions(other.positions), normals(other.normals), faces(other.faces)
+    positions(other.positions), normals(other.normals), edges(other.edges), faces(other.faces),
+    polygons(other.polygons), face_of_triangle(other.face_of_triangle), modified(other.modified),
+    name(other.name)
 {
 }
 
@@ -18,7 +20,10 @@ void Mesh::clear() noexcept
 {
     positions.clear();
     normals.clear();
+    edges.clear();
     faces.clear();
+    polygons.clear();
+    face_of_triangle.clear();
     modified = true;
 }
 

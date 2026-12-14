@@ -13,6 +13,7 @@
 
 #include "../utils/logger.h"
 #include "../utils/rendering.hpp"
+#include "triangulate.h"
 
 using Eigen::Matrix4f;
 using Eigen::Vector3f;
@@ -27,6 +28,29 @@ using std::string;
 using std::tuple;
 using std::unordered_map;
 using std::vector;
+
+// The vertices of one logical face of `Mesh`, as a variable-length list.
+//
+// `Mesh::polylines`/`faces` are triangulated for rendering, but the *logical* topology lives in
+// `Mesh::polygons` (a quad is one 4-gon). When that container is present it is authoritative, so
+// a quad stays a quad; otherwise every triangle in `faces` is its own logical face.
+vector<unsigned int> mesh_face_vertices(const Mesh& mesh, size_t index)
+{
+    if (mesh.polygons.size() == mesh.faces.size() && !mesh.polygons.empty()) {
+        return mesh.polygons[index];
+    }
+    if (!mesh.polygons.empty() && index < mesh.polygons.size()) {
+        return mesh.polygons[index];
+    }
+    const array<unsigned int, 3>& f = mesh.faces[index];
+    return {f[0], f[1], f[2]};
+}
+
+// Number of logical faces of `mesh`.
+size_t mesh_face_count(const Mesh& mesh)
+{
+    return mesh.polygons.empty() ? mesh.faces.size() : mesh.polygons.size();
+}
 
 size_t HalfedgeMesh::next_available_id = 0;
 
@@ -44,7 +68,7 @@ HalfedgeMesh::HalfedgeMesh(Object& object) : modified(false), object(object), me
     halfedge_arrows.color   = default_wireframe_color;
     logger                  = get_logger("Halfedge Mesh");
     const size_t n_vertices = mesh.positions.size();
-    const size_t n_faces    = mesh.faces.size();
+    const size_t n_faces    = mesh_face_count(mesh);
     // Map vertex's index in GL::Mesh to pointer.
     unordered_map<size_t, Vertex*> index_to_vertex;
     // The degree of each vertex (i.e. the number of faces that contains it).
@@ -74,7 +98,9 @@ HalfedgeMesh::HalfedgeMesh(Object& object) : modified(false), object(object), me
         Face* f = new_face();
         index_to_face.emplace(index, f);
 
-        array<unsigned int, 3> v = mesh.faces[index];
+        // A face in the mesh is allowed to be any polygon (triangles, quads, ...), so its
+        // vertices are read as a variable-length list instead of a fixed triple.
+        const vector<unsigned int> v = mesh_face_vertices(mesh, index);
         for (unsigned int vid: v) {
             ++v_degree[vid];
         }
@@ -86,12 +112,14 @@ HalfedgeMesh::HalfedgeMesh(Object& object) : modified(false), object(object), me
     // will be those that sit along the domain boundary (on boundary, but still
     // inside the mesh).
     for (size_t index = 0; index < n_faces; ++index) {
-        array<unsigned int, 3> v = mesh.faces[index];
-        array<Halfedge*, 3>    face_halfedges;
+        const vector<unsigned int>& v = mesh_face_vertices(mesh, index);
+        vector<Halfedge*>           face_halfedges;
+        face_halfedges.reserve(v.size());
+        const size_t degree = v.size();
         // For each pair of vertices, try to create a halfedge.
-        for (size_t i = 0; i < 3; ++i) {
+        for (size_t i = 0; i < degree; ++i) {
             size_t               a  = v[i];
-            size_t               b  = v[(i + 1) % 3];
+            size_t               b  = v[(i + 1) % degree];
             pair<size_t, size_t> ab = make_pair(a, b);
             Halfedge*            h_ab;
             if (endpoints_to_halfedge.find(ab) != endpoints_to_halfedge.end()) {
@@ -136,8 +164,8 @@ HalfedgeMesh::HalfedgeMesh(Object& object) : modified(false), object(object), me
             }
         }
         // Link halfedges along the face loop via `next` and `prev`.
-        for (size_t i = 0; i < 3; ++i) {
-            const size_t next_id          = (i + 1) % 3;
+        for (size_t i = 0; i < degree; ++i) {
+            const size_t next_id          = (i + 1) % degree;
             face_halfedges[i]->next       = face_halfedges[next_id];
             face_halfedges[next_id]->prev = face_halfedges[i];
         }
@@ -289,6 +317,14 @@ void HalfedgeMesh::sync()
         mesh.edges.push_back({v1, v2});
     }
     logger->debug("edge data is synchronized");
+    // Rebuild the logical face list and the triangle -> logical face mapping together. The index
+    // used here is the position in `mesh.polygons` (not `Face::id`, which is a global element id),
+    // so the mapping stays a compact 0..n-1 range that the picking code can index directly.
+    mesh.polygons.clear();
+    mesh.face_of_triangle.clear();
+    triangle_to_face.clear();
+    face_order.clear();
+    unsigned int face_index = 0;
     for (Face* f = faces.head; f != nullptr; f = f->next_node) {
         if (f->is_boundary) {
             // This is a virtual face representing a boundary loop, which should
@@ -301,11 +337,16 @@ void HalfedgeMesh::sync()
             v.push_back(vertex_to_index[h->from]);
             h = h->next;
         } while (h != f->halfedge);
-        if (v.size() != 3) {
-            logger->error("non-virtual face {} in halfedge mesh is not a triangle", f->id);
-        } else {
-            mesh.faces.push_back({v[0], v[1], v[2]});
+        // A logical face can be any polygon. It is kept in `mesh.polygons` as an n-gon and
+        // triangulated into `mesh.faces`; `face_of_triangle` and `triangle_to_face` are written in
+        // the same pass so that all three stay consistent.
+        mesh.polygons.push_back(v);
+        append_triangulated_face(v, face_index, mesh.faces, triangle_to_face);
+        for (size_t n = 0; n < v.size() - 2; ++n) {
+            mesh.face_of_triangle.push_back(face_index);
         }
+        face_order.push_back(f);
+        ++face_index;
     }
     logger->debug("face data is synchronized");
     mesh.modified = true;
@@ -320,11 +361,13 @@ tuple<Vector3f, Vector3f> HalfedgeMesh::halfedge_arrow_endpoints(const Halfedge*
 {
     Vertex* v1 = h->from;
     Vertex* v2 = h->next->from;
-    Vertex* v3 = h->next->next->from;
+    // A face can be any polygon, so the arrow is placed by pulling both ends away from the face
+    // center instead of using the third vertex of a triangle (`h->next->next`).
+    const Vector3f center = h->face->center();
     // Slightly rise the arrow from the face to ensure it will not be occluded.
     Vector3f delta = h->face->normal() * (v1->pos - v2->pos).norm() * 0.01f;
-    Vector3f from  = 0.86f * v1->pos + 0.09f * v2->pos + 0.05f * v3->pos + delta;
-    Vector3f to    = 0.09f * v1->pos + 0.86f * v2->pos + 0.05f * v3->pos + delta;
+    Vector3f from  = 0.85f * v1->pos + 0.15f * center + delta;
+    Vector3f to    = 0.85f * v2->pos + 0.15f * center + delta;
     return {from, to};
 }
 

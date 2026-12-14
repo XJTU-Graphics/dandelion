@@ -1,6 +1,8 @@
 #include "group.h"
 
+#include <algorithm>
 #include <set>
+#include <span>
 #include <utility>
 #include <format>
 #include <vector>
@@ -16,6 +18,7 @@
 
 #include "../utils/logger.h"
 #include "../utils/json_serialize.hpp"
+#include "../geometry/triangulate.h"
 
 using Eigen::Vector3f;
 using std::array;
@@ -42,10 +45,13 @@ Group::Group(const string& group_name) : name(group_name)
 bool Group::load_models(const string& file_path)
 {
     Assimp::Importer importer;
-    const aiScene*   scene = importer.ReadFile(
-        file_path, aiProcess_CalcTangentSpace | aiProcess_Triangulate
-                       | aiProcess_JoinIdenticalVertices | aiProcess_GenSmoothNormals
-                       | aiProcess_DropNormals
+    // Note: `aiProcess_Triangulate` is deliberately *not* requested. Triangulating at import time
+    // would destroy the mesh's logical topology (a quad would already be two triangles here), so
+    // polygon faces are preserved and triangulated later, with the logical face recorded for each
+    // produced triangle.
+    const aiScene* scene = importer.ReadFile(
+        file_path, aiProcess_CalcTangentSpace | aiProcess_JoinIdenticalVertices
+                       | aiProcess_GenSmoothNormals | aiProcess_DropNormals
     );
     if (scene == nullptr)
         return false;
@@ -87,19 +93,27 @@ bool Group::load_models(const string& file_path)
             object_normals.emplace_back(normal.x, normal.y, normal.z);
         }
         // Load faces into the object's GL::Mesh.
+        unsigned int logical_face_id = 0;
         for (unsigned int face_id = 0; face_id < n_faces; ++face_id) {
             const size_t vertices_per_face = faces[face_id].mNumIndices;
-            // Skip non-triangle faces.
-            if (vertices_per_face > 3) {
-                logger->warn("face {} in file has more than 3 vertices, skipped", face_id);
+            // Degenerate faces (fewer than 3 indices) cannot form a polygon.
+            if (vertices_per_face < 3) {
+                logger->warn(
+                    "face {} in file has fewer than 3 vertices ({}), skipped", face_id,
+                    vertices_per_face
+                );
                 continue;
             }
-            array<unsigned int, 3> f;
+            vector<unsigned int> polygon;
+            polygon.reserve(vertices_per_face);
             for (unsigned int current_vertex = 0; current_vertex < vertices_per_face;
                  ++current_vertex) {
                 const unsigned int vertex_id = faces[face_id].mIndices[current_vertex];
-                f[current_vertex]            = vertex_id;
+                polygon.push_back(vertex_id);
 
+                // Collect the boundary edges of the polygon. These are the *logical* edges of the
+                // mesh: the diagonals introduced by triangulation are never added here, so the
+                // wireframe in modeling mode does not show them.
                 const unsigned int next_vertex_id =
                     faces[face_id].mIndices[(current_vertex + 1) % vertices_per_face];
                 const unsigned int id_less               = std::min(vertex_id, next_vertex_id);
@@ -110,7 +124,20 @@ bool Group::load_models(const string& file_path)
                 exist_edges.insert(e);
                 object_edges.push_back({id_less, id_greater});
             }
-            object_faces.emplace_back(std::move(f));
+            // A polygon face is kept as an n-gon in `mesh.polygons` (the logical topology, so a
+            // quad stays a quad when the mesh enters modeling mode) and triangulated into
+            // `mesh.faces` for rendering, with the logical face index recorded per triangle.
+            const vector<std::array<unsigned int, 3>> triangles = triangulate_polygon(polygon);
+            if (triangles.empty()) {
+                logger->warn("face {} in file could not be triangulated, skipped", face_id);
+                continue;
+            }
+            object.mesh.polygons.push_back(polygon);
+            for (const std::array<unsigned int, 3>& tri: triangles) {
+                object_faces.push_back(tri);
+                object.mesh.face_of_triangle.push_back(logical_face_id);
+            }
+            ++logical_face_id;
         }
         object.mesh.modified = true;
         // Load material if it exists.
@@ -199,7 +226,7 @@ bool Group::save_models(const string& file_path)
 
     // create a mesh for each object
     scene.mNumMeshes = static_cast<unsigned int>(num_objects);
-    scene.mMeshes    = new aiMesh*[num_objects];
+    scene.mMeshes    = new aiMesh*[num_objects]{};
     for (size_t i = 0; i < num_objects; ++i) {
         const auto& object  = objects[i];
         auto*       ai_mesh = scene.mMeshes[i] = new aiMesh();
@@ -224,18 +251,31 @@ bool Group::save_models(const string& file_path)
             ai_mesh->mNormals[vertex_id]  = {normal.x(), normal.y(), normal.z()};
         }
 
-        // transfer faces (detecting and transfering loose edges is not necessary)
-        size_t num_faces = object->mesh.faces.size();
+        // Export the logical face rings. Legacy meshes provide only triangles.
+        const Mesh& mesh = object->mesh;
+        const bool has_polygons = !mesh.polygons.empty();
+        const size_t num_faces = has_polygons ? mesh.polygons.size() : mesh.faces.size();
         logger->debug("transfering {} faces", num_faces);
         ai_mesh->mNumFaces = static_cast<unsigned int>(num_faces);
         ai_mesh->mFaces    = new aiFace[num_faces];
         for (size_t face_id = 0; face_id < num_faces; ++face_id) {
-            auto face                            = object->mesh.faces[face_id];
-            ai_mesh->mFaces[face_id].mNumIndices = 3;
-            ai_mesh->mFaces[face_id].mIndices    = new unsigned int[3]{
-                static_cast<unsigned int>(face[0]), static_cast<unsigned int>(face[1]),
-                static_cast<unsigned int>(face[2])
+            const auto vertices = has_polygons
+                ? std::span<const unsigned int>(mesh.polygons[face_id])
+                : std::span<const unsigned int>(mesh.faces[face_id]);
+            const auto invalid_index = [num_vertices](unsigned int index) {
+                return index >= num_vertices;
             };
+            if (vertices.size() < 3 || std::any_of(vertices.begin(), vertices.end(), invalid_index)) {
+                logger->error("object {} has invalid vertex indices in face {}", object->id, face_id);
+                return false;
+            }
+
+            aiFace& face     = ai_mesh->mFaces[face_id];
+            face.mNumIndices = static_cast<unsigned int>(vertices.size());
+            face.mIndices    = new unsigned int[vertices.size()];
+            std::copy(vertices.begin(), vertices.end(), face.mIndices);
+            ai_mesh->mPrimitiveTypes |=
+                vertices.size() == 3 ? aiPrimitiveType_TRIANGLE : aiPrimitiveType_POLYGON;
         }
     }
 

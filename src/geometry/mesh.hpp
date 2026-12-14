@@ -49,6 +49,27 @@ struct Mesh
     std::vector<std::array<unsigned int, 2>> edges;
     /*! \~chinese 面片的顶点索引。 */
     std::vector<std::array<unsigned int, 3>> faces;
+    /*!
+     * \~chinese
+     * \brief 逻辑面片的顶点环。
+     *
+     * 每个元素是一个逻辑面片按逆时针排列的顶点下标环，长度可以是 3（三角形）、4（四边形）
+     * 或更大。它保存网格的**逻辑拓扑**：进入建模模式时，`HalfedgeMesh` 依据它建立半边连接，
+     * 因此四边形能作为一个四边形被选中和编辑，而不会被当成两个三角形。
+     *
+     * 渲染与求交只使用已经剖分好的 `faces`，两者通过 `face_of_triangle` 关联。
+     * 这个容器为空时（例如某些渲染器测试数据），逻辑面片退化为 `faces` 中的三角形。
+     */
+    std::vector<std::vector<unsigned int>> polygons;
+    /*!
+     * \~chinese
+     * \brief 每个三角形所属逻辑面片的序号。
+     *
+     * 一个逻辑面片（例如四边形）会被剖分为一到多个三角形写入 `faces`，这个数组记录
+     * `faces[i]` 属于 `polygons` 中的第几个面片，长度与 `faces` 相同。拾取时用它把命中的
+     * 三角形映射回逻辑面片。当它为空时，第 i 个三角形被视为独立的第 i 个面片。
+     */
+    std::vector<unsigned int> face_of_triangle;
     /*! \~chinese 相较于上次渲染，该 Mesh 是否被修改过。 */
     bool modified;
     /*! \~chinese 名称。 */

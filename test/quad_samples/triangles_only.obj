@@ -1,0 +1,9 @@
+# A pure triangle mesh: two triangles sharing the edge (v2, v3).
+# Expected: 2 triangles, 5 logical edges, no triangulation at all.
+v 0.0 0.0 0.0
+v 1.0 0.0 0.0
+v 1.0 1.0 0.0
+v 0.0 1.0 0.0
+vn 0.0 0.0 1.0
+f 1 2 3
+f 1 3 4

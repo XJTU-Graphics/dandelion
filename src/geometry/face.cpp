@@ -12,13 +12,20 @@ Face::Face(size_t face_id, bool is_boundary) :
 
 Vector3f Face::area_weighted_normal()
 {
-    Halfedge* h  = halfedge;
-    Vertex*   v1 = h->from;
-    Vertex*   v2 = h->next->from;
-    Vertex*   v3 = h->next->next->from;
-    Vector3f  a  = v2->pos - v1->pos;
-    Vector3f  b  = v3->pos - v1->pos;
-    return a.cross(b);
+    // A face can be any polygon, so the normal is the sum of the area weighted normals of the
+    // triangle fan around its first vertex (the Newell sum). For a triangle this reduces to the
+    // cross product of the two edges at `halfedge->from`.
+    const Halfedge* h      = halfedge;
+    const Vertex*   v1     = h->from;
+    const Halfedge* cursor = h->next;
+    Vector3f        result(0.0f, 0.0f, 0.0f);
+    while (cursor->next != h) {
+        const Vertex* v2 = cursor->from;
+        const Vertex* v3 = cursor->next->from;
+        result += (v2->pos - v1->pos).cross(v3->pos - v1->pos);
+        cursor = cursor->next;
+    }
+    return result;
 }
 
 Vector3f Face::normal()

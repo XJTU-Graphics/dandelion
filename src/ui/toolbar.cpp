@@ -81,13 +81,159 @@ void Toolbar::render(Scene& scene)
     ImGui::End(); // End Tools
 }
 
+namespace
+{
+// Sentinel for "no such element".
+constexpr unsigned int no_index = ~0u;
+
+// Index of `vertex` in the render mesh, i.e. the index used by Mesh::positions.
+unsigned int vertex_mesh_index(const HalfedgeMesh& mesh, const Vertex* vertex)
+{
+    for (size_t i = 0; i < mesh.v_pointers.size(); ++i) {
+        if (mesh.v_pointers[i] == vertex) {
+            return static_cast<unsigned int>(i);
+        }
+    }
+    return no_index;
+}
+
+// Position of `face` in Mesh::polygons, which is also its index in HalfedgeMesh::face_order.
+unsigned int face_mesh_index(const HalfedgeMesh& mesh, const Face* face)
+{
+    for (size_t i = 0; i < mesh.face_order.size(); ++i) {
+        if (mesh.face_order[i] == face) {
+            return static_cast<unsigned int>(i);
+        }
+    }
+    // face_order is filled by sync(); before the first sync, fall back to the face list order.
+    unsigned int index = 0;
+    for (const Face* f = mesh.faces.head; f != nullptr; f = f->next_node) {
+        if (f->is_boundary) {
+            continue;
+        }
+        if (f == face) {
+            return index;
+        }
+        ++index;
+    }
+    return no_index;
+}
+
+// The edge joining two vertices, or nullptr if they are not adjacent.
+Edge* edge_between(Vertex* a, Vertex* b)
+{
+    if (a == nullptr || b == nullptr) {
+        return nullptr;
+    }
+    Halfedge* h = a->halfedge;
+    do {
+        if (h->inv->from == b) {
+            return h->edge;
+        }
+        h = h->inv->next;
+    } while (h != a->halfedge);
+    return nullptr;
+}
+
+// Whether `object` still belongs to the scene (the selected object can be deleted while the user is
+// outside modeling mode).
+bool object_exists(const Scene& scene, const Object* object)
+{
+    if (object == nullptr) {
+        return false;
+    }
+    for (const auto& group: scene.groups) {
+        for (const auto& candidate: group->objects) {
+            if (candidate.get() == object) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+} // namespace
+
+void Toolbar::remember_element(const Scene& scene)
+{
+    saved_element = ElementBookmark{};
+    if (!scene.halfedge_mesh) {
+        return;
+    }
+    const HalfedgeMesh& mesh = *scene.halfedge_mesh;
+    if (const auto* vertex = std::get_if<Vertex*>(&scene.selected_element)) {
+        const unsigned int index = vertex_mesh_index(mesh, *vertex);
+        if (index != no_index) {
+            saved_element.kind  = ElementBookmark::Kind::Vertex;
+            saved_element.first = index;
+        }
+    } else if (const auto* edge = std::get_if<Edge*>(&scene.selected_element)) {
+        const unsigned int from = vertex_mesh_index(mesh, (*edge)->halfedge->from);
+        const unsigned int to   = vertex_mesh_index(mesh, (*edge)->halfedge->inv->from);
+        if (from != no_index && to != no_index) {
+            saved_element.kind   = ElementBookmark::Kind::Edge;
+            saved_element.first  = from;
+            saved_element.second = to;
+        }
+    } else if (const auto* face = std::get_if<Face*>(&scene.selected_element)) {
+        const unsigned int index = face_mesh_index(mesh, *face);
+        if (index != no_index) {
+            saved_element.kind  = ElementBookmark::Kind::Face;
+            saved_element.first = index;
+        }
+    }
+}
+
+void Toolbar::restore_element(Scene& scene)
+{
+    if (saved_element.kind == ElementBookmark::Kind::None || !scene.halfedge_mesh) {
+        return;
+    }
+    HalfedgeMesh& mesh = *scene.halfedge_mesh;
+    SelectableType restored{};
+    switch (saved_element.kind) {
+    case ElementBookmark::Kind::Vertex:
+        if (saved_element.first < mesh.v_pointers.size()) {
+            restored = mesh.v_pointers[saved_element.first];
+        }
+        break;
+    case ElementBookmark::Kind::Edge:
+        if (saved_element.first < mesh.v_pointers.size()
+            && saved_element.second < mesh.v_pointers.size()) {
+            if (Edge* edge = edge_between(
+                    mesh.v_pointers[saved_element.first], mesh.v_pointers[saved_element.second]
+                )) {
+                restored = edge;
+            }
+        }
+        break;
+    case ElementBookmark::Kind::Face:
+        if (saved_element.first < mesh.face_order.size()) {
+            restored = mesh.face_order[saved_element.first];
+        }
+        break;
+    case ElementBookmark::Kind::None: break;
+    }
+    saved_element = ElementBookmark{};
+    if (std::holds_alternative<std::monostate>(restored)) {
+        return;
+    }
+    on_element_selected(restored);
+}
+
 void Toolbar::switch_mode(WorkingMode target_mode, Scene& scene)
 {
     if (target_mode == mode) [[likely]]
         return;
+    Object* kept_object = nullptr;
+    bool    left_model  = false;
     switch (mode) {
     case WorkingMode::MODEL:
     {
+        // The halfedge mesh is destroyed below, so the element selection and the selected object
+        // have to be remembered before that happens.
+        remember_element(scene);
+        kept_object = scene.selected_object;
+        left_model  = true;
         if (scene.halfedge_mesh)
             scene.halfedge_mesh.reset();
         break;
@@ -108,8 +254,18 @@ void Toolbar::switch_mode(WorkingMode target_mode, Scene& scene)
     switch (target_mode) {
     case WorkingMode::MODEL:
     {
+        // The selected object is dropped when leaving the mode, so only rebuild when one is known.
+        if (!object_exists(scene, scene.selected_object)) {
+            scene.selected_object = nullptr;
+        }
         if (scene.selected_object) {
             scene.halfedge_mesh = make_unique<HalfedgeMesh>(*scene.selected_object);
+            // The halfedge mesh starts out unmodified, but the render data still has to be
+            // synchronized once so that the triangle -> logical face mapping used by picking is
+            // available as soon as modeling mode is entered. It is also required to re-resolve a
+            // remembered element selection below (face_order is filled here).
+            scene.halfedge_mesh->modified = true;
+            scene.halfedge_mesh->sync();
         }
         break;
     }
@@ -117,6 +273,14 @@ void Toolbar::switch_mode(WorkingMode target_mode, Scene& scene)
     }
     mode = target_mode;
     on_selection_canceled();
+    if (left_model) {
+        // Keep the object selected when leaving modeling mode, so that switching back in can
+        // rebuild the halfedge mesh for it and the selection round-trip works.
+        scene.selected_object = kept_object;
+    }
+    if (target_mode == WorkingMode::MODEL) {
+        restore_element(scene);
+    }
 }
 
 void Toolbar::scene_hierarchies(Scene& scene)

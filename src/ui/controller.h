@@ -162,6 +162,15 @@ private:
      * \param ray 根据点击位置生成的射线（世界坐标系下）
      */
     void pick_element(Ray& ray);
+    /*!
+     * \~chinese
+     * \brief 把一个以像素为单位的拾取半径换算为深度 `depth` 处的世界坐标距离。
+     *
+     * 拾取顶点或边时使用这个容差：它与相机的视角和窗口高度相关，从而在屏幕上表现为固定的
+     * 像素宽度，不随相机拉近或拉远而变化。
+     * \param depth 交点到相机的位置沿视线方向的距离（射线参数 \f$t\f$ ）。
+     */
+    float picking_tolerance_pixels(float depth) const;
     /*! \~chinese 选择物体并更新 `Scene::selected_object` 。 */
     void select_object(Object* object);
     /*! \~chinese 选择半边并更新 `highlighted_halfedge` 。 */
