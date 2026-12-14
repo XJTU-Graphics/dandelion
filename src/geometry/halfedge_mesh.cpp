@@ -44,7 +44,17 @@ HalfedgeMesh::HalfedgeMesh(Object& object) : modified(false), object(object), me
     halfedge_arrows.color   = default_wireframe_color;
     logger                  = get_logger("Halfedge Mesh");
     const size_t n_vertices = mesh.positions.size();
-    const size_t n_faces    = mesh.faces.size();
+    // 面的顶点环来自 polygons；polygons 为空表示未提供多边形拓扑，退化为逐三角形。
+    const bool   has_polygons = !mesh.polygons.empty();
+    const size_t n_faces      = has_polygons ? mesh.polygons.size() : mesh.faces.size();
+    // 取一个面的有序顶点环，长度 n 由该面的实际顶点数决定。
+    auto face_loop = [this, has_polygons](size_t index) -> vector<unsigned int> {
+        if (has_polygons) {
+            return mesh.polygons[index];
+        }
+        const array<unsigned int, 3>& triangle = mesh.faces[index];
+        return {triangle[0], triangle[1], triangle[2]};
+    };
     // Map vertex's index in GL::Mesh to pointer.
     unordered_map<size_t, Vertex*> index_to_vertex;
     // The degree of each vertex (i.e. the number of faces that contains it).
@@ -74,8 +84,7 @@ HalfedgeMesh::HalfedgeMesh(Object& object) : modified(false), object(object), me
         Face* f = new_face();
         index_to_face.emplace(index, f);
 
-        array<unsigned int, 3> v = mesh.faces[index];
-        for (unsigned int vid: v) {
+        for (unsigned int vid: face_loop(index)) {
             ++v_degree[vid];
         }
     }
@@ -86,12 +95,13 @@ HalfedgeMesh::HalfedgeMesh(Object& object) : modified(false), object(object), me
     // will be those that sit along the domain boundary (on boundary, but still
     // inside the mesh).
     for (size_t index = 0; index < n_faces; ++index) {
-        array<unsigned int, 3> v = mesh.faces[index];
-        array<Halfedge*, 3>    face_halfedges;
+        const vector<unsigned int> v = face_loop(index);
+        const size_t               n = v.size();
+        vector<Halfedge*>          face_halfedges(n);
         // For each pair of vertices, try to create a halfedge.
-        for (size_t i = 0; i < 3; ++i) {
+        for (size_t i = 0; i < n; ++i) {
             size_t               a  = v[i];
-            size_t               b  = v[(i + 1) % 3];
+            size_t               b  = v[(i + 1) % n];
             pair<size_t, size_t> ab = make_pair(a, b);
             Halfedge*            h_ab;
             if (endpoints_to_halfedge.find(ab) != endpoints_to_halfedge.end()) {
@@ -136,8 +146,8 @@ HalfedgeMesh::HalfedgeMesh(Object& object) : modified(false), object(object), me
             }
         }
         // Link halfedges along the face loop via `next` and `prev`.
-        for (size_t i = 0; i < 3; ++i) {
-            const size_t next_id          = (i + 1) % 3;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t next_id          = (i + 1) % n;
             face_halfedges[i]->next       = face_halfedges[next_id];
             face_halfedges[next_id]->prev = face_halfedges[i];
         }
@@ -257,18 +267,20 @@ void HalfedgeMesh::sync()
 
     logger->info("synchronize halfedge mesh to object {} (ID: {})", object.name, object.id);
 
+    // 收集阶段：先在局部容器里准备好新数据，通过校验前不修改 object.mesh。
+    // 顶点按遍历顺序建立 Vertex* 到新索引的映射。
     unordered_map<Vertex*, unsigned int> vertex_to_index;
+    vector<Vertex*>                      vertex_order;
+    vector<Vector3f>                     positions;
+    vector<Vector3f>                     normals;
     unsigned int                         counter = 0;
-    mesh.clear();
-    // Copy the vertices in HalfedgeMesh to GL::Mesh, use area weighted normal
-    // as estimation of vertex normal.
-    v_pointers.reserve(vertices.size);
-    v_pointers.resize(vertices.size);
+    vertex_order.reserve(vertices.size);
+    positions.reserve(vertices.size);
+    normals.reserve(vertices.size);
     for (Vertex* v = vertices.head; v != nullptr; v = v->next_node) {
-        mesh.positions.push_back(v->pos);
-        vertex_to_index[v]  = counter;
-        v_indices[v]        = static_cast<size_t>(counter);
-        v_pointers[counter] = v;
+        positions.push_back(v->pos);
+        vertex_order.push_back(v);
+        vertex_to_index[v] = counter;
         ++counter;
 
         // Traverse all adjacent faces to calculate a weighted average normal.
@@ -280,15 +292,20 @@ void HalfedgeMesh::sync()
             h = h->inv->next;
         } while (h != v->halfedge);
         normal.normalize();
-        mesh.normals.emplace_back(std::move(normal));
+        normals.emplace_back(std::move(normal));
     }
-    logger->debug("vertex data is synchronized");
+    logger->debug("vertex data is collected");
+
+    vector<array<unsigned int, 2>> edge_indices;
     for (Edge* e = edges.head; e != nullptr; e = e->next_node) {
         unsigned int v1 = vertex_to_index[e->halfedge->from];
         unsigned int v2 = vertex_to_index[e->halfedge->inv->from];
-        mesh.edges.push_back({v1, v2});
+        edge_indices.push_back({v1, v2});
     }
-    logger->debug("edge data is synchronized");
+    logger->debug("edge data is collected");
+
+    // 沿每个真实面的 next 收集有序顶点环，跳过边界虚面。
+    vector<vector<unsigned int>> polygons;
     for (Face* f = faces.head; f != nullptr; f = f->next_node) {
         if (f->is_boundary) {
             // This is a virtual face representing a boundary loop, which should
@@ -296,20 +313,51 @@ void HalfedgeMesh::sync()
             continue;
         }
         Halfedge*            h = f->halfedge;
-        vector<unsigned int> v;
+        vector<unsigned int> loop;
         do {
-            v.push_back(vertex_to_index[h->from]);
+            loop.push_back(vertex_to_index[h->from]);
             h = h->next;
         } while (h != f->halfedge);
-        if (v.size() != 3) {
-            logger->error("non-virtual face {} in halfedge mesh is not a triangle", f->id);
-        } else {
-            mesh.faces.push_back({v[0], v[1], v[2]});
+        if (loop.size() < 3) {
+            logger->error(
+                "non-virtual face {} in halfedge mesh has {} vertices, which cannot form a polygon",
+                f->id, loop.size()
+            );
+            return;
+        }
+        polygons.push_back(std::move(loop));
+    }
+    logger->debug("face data is collected");
+
+    // polygons 是逻辑拓扑，faces 与 face_of_triangle 是派生视图：
+    // 以 v0 为扇心把每个面环三角化，三份数据共用同一套新顶点编号。
+    vector<array<unsigned int, 3>> triangles;
+    vector<unsigned int>           face_of_triangle;
+    for (size_t index = 0; index < polygons.size(); ++index) {
+        const vector<unsigned int>& loop = polygons[index];
+        for (size_t i = 1; i + 1 < loop.size(); ++i) {
+            triangles.push_back({loop[0], loop[i], loop[i + 1]});
+            face_of_triangle.push_back(static_cast<unsigned int>(index));
         }
     }
-    logger->debug("face data is synchronized");
-    mesh.modified = true;
+    logger->debug("triangles are generated");
+
+    // 写回阶段：校验通过，清空并替换 object.mesh 的几何数据。
+    mesh.clear();
+    mesh.positions        = std::move(positions);
+    mesh.normals          = std::move(normals);
+    mesh.edges            = std::move(edge_indices);
+    mesh.faces            = std::move(triangles);
+    mesh.polygons         = std::move(polygons);
+    mesh.face_of_triangle = std::move(face_of_triangle);
+    mesh.modified         = true;
     logger->debug("all data is synchronized, source mesh marked as modified");
+
+    v_pointers.assign(vertex_order.begin(), vertex_order.end());
+    for (const auto& [vertex, index] : vertex_to_index) {
+        v_indices[vertex] = index;
+    }
+
     regenerate_halfedge_arrows();
     logger->debug("halfedge arrows are regenerated");
     modified = false;
