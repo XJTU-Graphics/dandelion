@@ -113,8 +113,7 @@ HalfedgeMesh::HalfedgeMesh(Object& object) : modified(false), object(object), me
     // inside the mesh).
     for (size_t index = 0; index < n_faces; ++index) {
         const vector<unsigned int>& v = mesh_face_vertices(mesh, index);
-        vector<Halfedge*>           face_halfedges;
-        face_halfedges.reserve(v.size());
+        vector<Halfedge*>           face_halfedges(v.size());
         const size_t degree = v.size();
         // For each pair of vertices, try to create a halfedge.
         for (size_t i = 0; i < degree; ++i) {
