@@ -42,11 +42,23 @@ bool Shader::load_vertex_shader(const char* file_path)
         logger->error("The specified vertex shader path is not a regular file.");
         return false;
     }
-    size_t size                   = static_cast<size_t>(fs::file_size(vertex_shader_path));
-    vertex_shader_source          = make_unique<char[]>(size + 1);
-    std::FILE* vertex_shader_file = fopen(vertex_shader_path.string().c_str(), "r");
-    size_t     bytes_read         = fread(vertex_shader_source.get(), size, 1, vertex_shader_file);
+    const size_t size               = static_cast<size_t>(fs::file_size(vertex_shader_path));
+    vertex_shader_source            = make_unique<char[]>(size + 1);
+    std::FILE* vertex_shader_file   = fopen(vertex_shader_path.string().c_str(), "r");
+    if (vertex_shader_file == nullptr) {
+        logger->error("Failed to open the vertex shader file: {}", file_path);
+        return false;
+    }
+    const size_t bytes_read  = fread(vertex_shader_source.get(), 1, size, vertex_shader_file);
+    const bool   read_failed = std::ferror(vertex_shader_file) != 0;
     fclose(vertex_shader_file);
+    if (read_failed) {
+        logger->error("Failed to read the vertex shader file: {}", file_path);
+        return false;
+    }
+    // 文本模式下 CRLF 会被转换成 LF，实际读到的字节数可能小于文件长度，
+    // 这是正常情况，不应视为空文件。
+    vertex_shader_source[bytes_read] = '\0';
     if (bytes_read == (size_t)0) {
         logger->warn("The vertex shader file is empty!");
     }
@@ -67,11 +79,23 @@ bool Shader::load_fragment_shader(const char* file_path)
         logger->error("The specified fragment shader path is not a regular file.");
         return false;
     }
-    size_t size                     = static_cast<size_t>(fs::file_size(fragment_shader_path));
+    const size_t size               = static_cast<size_t>(fs::file_size(fragment_shader_path));
     fragment_shader_source          = make_unique<char[]>(size + 1);
     std::FILE* fragment_shader_file = fopen(fragment_shader_path.string().c_str(), "r");
-    size_t     bytes_read = fread(fragment_shader_source.get(), size, 1, fragment_shader_file);
+    if (fragment_shader_file == nullptr) {
+        logger->error("Failed to open the fragment shader file: {}", file_path);
+        return false;
+    }
+    const size_t bytes_read  = fread(fragment_shader_source.get(), 1, size, fragment_shader_file);
+    const bool   read_failed = std::ferror(fragment_shader_file) != 0;
     fclose(fragment_shader_file);
+    if (read_failed) {
+        logger->error("Failed to read the fragment shader file: {}", file_path);
+        return false;
+    }
+    // 文本模式下 CRLF 会被转换成 LF，实际读到的字节数可能小于文件长度，
+    // 这是正常情况，不应视为空文件。
+    fragment_shader_source[bytes_read] = '\0';
     if (bytes_read == (size_t)0) {
         logger->warn("The fragment shader file is empty!");
     }
